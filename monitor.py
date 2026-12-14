@@ -1,285 +1,1010 @@
 import os
 import json
 import time
-import urllib.request
-import urllib.parse
-import statistics
+import statistics as st
+import urllib.request as u
+import urllib.parse as p
+from pathlib import Path
 from datetime import datetime, timezone, timedelta
+import io
+import uuid
 
-SYMBOLS = [
-    "XAU-USDT-SWAP",
-    "BTC-USDT-SWAP",
-    "ETH-USDT-SWAP"
-]
+SYMBOLS = (
+    'XAU-USDT-SWAP',
+    'BTC-USDT-SWAP',
+    'ETH-USDT-SWAP'
+)
 
 CAPITAL = 170
 LEVERAGE = 10
 RISK = 2
 FEE = 0.0005
 
-TOKEN = os.environ["TG_TOKEN"]
-CHAT_ID = os.environ["TG_CHAT_ID"]
+TZ = timezone(timedelta(hours=8))
+STATE = Path('.monitor-state/state.json')
+TEST = os.getenv(
+    'TEST_MODE', 'false'
+).lower() == 'true'
 
-def telegram(message):
-    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    data = urllib.parse.urlencode({
-        "chat_id": CHAT_ID,
-        "text": message
-    }).encode()
 
-    try:
-        with urllib.request.urlopen(
-            url, data=data, timeout=20
-        ) as response:
-            result = json.load(response)
-            if not result.get("ok"):
-                raise RuntimeError("Telegram failed")
-    except Exception:
-        raise RuntimeError("Telegram delivery failed") from None
+def stamp(t):
+    return datetime.fromtimestamp(
+        t, TZ
+    ).strftime('%m/%d %H:%M')
 
-def candles(symbol, bar):
-    params = urllib.parse.urlencode({
-        "instId": symbol,
-        "bar": bar,
-        "limit": 150
-    })
-    url = (
-        "https://www.okx.com/api/v5/market/candles?"
-        + params
-    )
-    request = urllib.request.Request(
-        url, headers={"User-Agent": "MarketMonitor/1.0"}
-    )
-    with urllib.request.urlopen(
-        request, timeout=20
-    ) as response:
-        result = json.load(response)
 
-    if result.get("code") != "0":
-        raise RuntimeError("OKX API error")
+def load():
+    if not STATE.exists():
+        return {
+            'sent': {},
+            'paper': {},
+            'stats': {
+                'win': 0,
+                'loss': 0,
+                'expired': 0,
+                'r': 0
+            }
+        }
+    return json.loads(STATE.read_text())
 
-    rows = [
-        x for x in result["data"]
-        if x[8] == "1"
-    ]
-    rows.sort(key=lambda x: int(x[0]))
 
-    if len(rows) < 60:
-        raise RuntimeError("Not enough candles")
+def save(s):
+    STATE.parent.mkdir(exist_ok=True)
+    tmp = STATE.with_suffix('.tmp')
+    tmp.write_text(json.dumps(s))
+    tmp.replace(STATE)
 
-    interval = {
-        "5m": 300,
-        "15m": 900,
-        "1H": 3600
-    }[bar]
 
-    close_time = int(rows[-1][0]) / 1000 + interval
+def telegram(text, photo=None):
+    token = os.environ['TG_TOKEN']
+    chat = os.environ['TG_CHAT_ID']
 
-    if time.time() - close_time > interval + 120:
-        raise RuntimeError("Stale candles")
-
-    return rows
-
-def ema(values, period):
-    result = [values[0]]
-    k = 2 / (period + 1)
-    for value in values[1:]:
-        result.append(
-            value * k + result[-1] * (1-k)
-        )
-    return result
-
-def rsi(values, period):
-    changes = [
-        b-a for a,b in zip(values, values[1:])
-    ]
-    gains = [max(x,0) for x in changes]
-    losses = [max(-x,0) for x in changes]
-
-    gain = sum(gains[:period]) / period
-    loss = sum(losses[:period]) / period
-
-    for g,l in zip(
-        gains[period:], losses[period:]
-    ):
-        gain = (gain*(period-1)+g)/period
-        loss = (loss*(period-1)+l)/period
-
-    if loss == 0:
-        return 100 if gain > 0 else 50
-
-    return 100 - 100/(1+gain/loss)
-
-def macd(values):
-    fast = ema(values,12)
-    slow = ema(values,26)
-    dif = [a-b for a,b in zip(fast,slow)]
-    dea = ema(dif,9)
-    return [
-        a-b for a,b in zip(dif,dea)
-    ]
-
-def analyze(symbol):
-    m5 = candles(symbol,"5m")
-    m15 = candles(symbol,"15m")
-    h1 = candles(symbol,"1H")
-
-    c5 = [float(x[4]) for x in m5]
-    c15 = [float(x[4]) for x in m15]
-    c1h = [float(x[4]) for x in h1]
-
-    price = c5[-1]
-    e5 = ema(c5,5)[-1]
-    e10 = ema(c5,10)[-1]
-    e20 = ema(c5,20)[-1]
-
-    r6 = rsi(c5,6)
-    r12 = rsi(c5,12)
-    r24 = rsi(c5,24)
-
-    histogram = macd(c5)
-
-    bull = (
-        c1h[-1] > ema(c1h,20)[-1]
-        and c15[-1] > ema(c15,20)[-1]
-    )
-    bear = (
-        c1h[-1] < ema(c1h,20)[-1]
-        and c15[-1] < ema(c15,20)[-1]
+    method = (
+        'sendMessage'
+        if photo is None
+        else 'sendPhoto'
     )
 
-    support = min(
-        float(x[3]) for x in m5[-21:-1]
-    )
-    resistance = max(
-        float(x[2]) for x in m5[-21:-1]
-    )
+    fields = {
+        'chat_id': chat,
+        'text' if photo is None
+        else 'caption': text
+    }
 
-    volume = float(m5[-1][5])
-    average_volume = statistics.mean(
-        float(x[5]) for x in m5[-21:-1]
-    )
-
-    volume_ok = volume > average_volume * 1.2
-
-    long_signal = (
-        bull
-        and price > e5 > e10 > e20
-        and 50 < r6 < 75
-        and histogram[-1] > 0
-        and histogram[-1] > histogram[-2]
-        and price > float(m5[-2][2])
-        and volume_ok
-    )
-
-    short_signal = (
-        bear
-        and price < e5 < e10 < e20
-        and 25 < r6 < 50
-        and histogram[-1] < 0
-        and histogram[-1] < histogram[-2]
-        and price < float(m5[-2][3])
-        and volume_ok
-    )
-
-    now = datetime.now(
-        timezone(timedelta(hours=8))
-    ).strftime("%m/%d %H:%M")
-
-    summary = (
-        f"{symbol}\n"
-        f"時間：{now} 台灣時間\n"
-        f"收盤價：{price:.4f}\n"
-        f"RSI6：{r6:.1f}\n"
-        f"RSI12：{r12:.1f}\n"
-        f"RSI24：{r24:.1f}\n"
-        f"支撐：{support:.4f}\n"
-        f"壓力：{resistance:.4f}\n"
-    )
-
-    print(summary)
-
-    if long_signal:
-        side = "做多"
-        stop = min(
-            float(x[3]) for x in m5[-5:]
-        )
-        target = resistance
-        distance = price-stop
-        reward = target-price
-
-    elif short_signal:
-        side = "做空"
-        stop = max(
-            float(x[2]) for x in m5[-5:]
-        )
-        target = support
-        distance = stop-price
-        reward = price-target
+    if photo is None:
+        data = p.urlencode(fields).encode()
+        headers = {}
 
     else:
-        return summary
+        boundary = uuid.uuid4().hex
+        data = b''
 
-    if distance <= 0 or reward <= 0:
-        return summary
+        for k, v in fields.items():
+            data += (
+                f'--{boundary}\r\n'
+                f'Content-Disposition: form-data; '
+                f'name="{k}"\r\n\r\n'
+                f'{v}\r\n'
+            ).encode()
 
-    net_risk = distance + (price+stop)*FEE
-    net_reward = reward - (price+target)*FEE
+        data += (
+            f'--{boundary}\r\n'
+            'Content-Disposition: form-data; '
+            'name="photo"; filename="chart.png"\r\n'
+            'Content-Type: image/png\r\n\r\n'
+        ).encode()
 
-    rr = net_reward/net_risk
+        data += photo
+        data += f'\r\n--{boundary}--\r\n'.encode()
 
-    if rr < 2:
-        return summary
+        headers = {
+            'Content-Type':
+            f'multipart/form-data; boundary={boundary}'
+        }
 
-    quantity = RISK/net_risk
-    margin = quantity*price/LEVERAGE
-
-    if margin > CAPITAL*0.35:
-        return summary
-
-    telegram(
-        f"交易觀察訊號：{side}\n\n"
-        + summary
-        + f"\n參考進場：{price:.4f}\n"
-        + f"停損：{stop:.4f}\n"
-        + f"目標：{target:.4f}\n"
-        + f"報酬風險比：{rr:.2f}\n"
-        + f"參考保證金：{margin:.2f} U\n"
-        + f"計畫風險：{RISK} U\n"
-        + "請確認即時行情後自行判斷。\n"
-        + "未計滑價與資金費。"
-    )
-
-    return summary
-
-def main():
-    test_mode = os.environ.get(
-        "TEST_MODE","false"
-    ).lower() == "true"
-
-    if test_mode:
-        telegram(
-            "監控系統連線測試成功！\n"
-            "監控標的：黃金、BTC、ETH"
+    try:
+        url = (
+            f'https://api.telegram.org/'
+            f'bot{token}/{method}'
         )
 
-    errors = 0
+        req = u.Request(
+            url,
+            data=data,
+            headers=headers
+        )
+
+        with u.urlopen(req, timeout=20) as r:
+            if not json.load(r).get('ok'):
+                raise ValueError()
+
+    except Exception:
+        raise RuntimeError(
+            'Telegram delivery failed'
+        ) from None
+
+
+def candles(symbol, bar):
+    interval = {
+        '5m': 300,
+        '15m': 900,
+        '1H': 3600
+    }[bar]
+
+    url = (
+        'https://www.okx.com/api/v5/market/candles?'
+        + p.urlencode({
+            'instId': symbol,
+            'bar': bar,
+            'limit': 200
+        })
+    )
+
+    for attempt in range(3):
+        try:
+            req = u.Request(
+                url,
+                headers={
+                    'User-Agent': 'MarketMonitor/2.0'
+                }
+            )
+
+            with u.urlopen(req, timeout=12) as r:
+                j = json.load(r)
+
+            if j.get('code') != '0':
+                raise ValueError(
+                    'OKX code ' + str(j.get('code'))
+                )
+
+            rows = sorted({
+                int(x[0]) // 1000: [
+                    int(x[0]) // 1000,
+                    *map(float, x[1:6])
+                ]
+                for x in j['data']
+                if x[8] == '1'
+            }.values())
+
+            if len(rows) < 60:
+                raise ValueError('too few candles')
+
+            age = (
+                time.time()
+                - rows[-1][0]
+                - interval
+            )
+
+            if not -5 <= age <= interval + 120:
+                raise ValueError('stale candles')
+
+            if any(
+                b[0] - a[0] != interval
+                for a, b in zip(
+                    rows[-60:-1],
+                    rows[-59:]
+                )
+            ):
+                raise ValueError('candle gaps')
+
+            return rows
+
+        except Exception as e:
+            if attempt == 2:
+                raise RuntimeError(
+                    f'{bar}: '
+                    f'{type(e).__name__}: '
+                    f'{str(e)[:100]}'
+                ) from None
+
+            time.sleep(2 ** attempt)
+
+
+def ema(v, n):
+    out = [v[0]]
+    k = 2 / (n + 1)
+
+    for x in v[1:]:
+        out.append(
+            k * x + (1-k) * out[-1]
+        )
+
+    return out
+
+
+def rsi(v, n):
+    d = [
+        b-a
+        for a, b in zip(v, v[1:])
+    ]
+
+    g = [max(x, 0) for x in d]
+    l = [max(-x, 0) for x in d]
+
+    a = st.mean(g[:n])
+    b = st.mean(l[:n])
+
+    out = [float('nan')] * n
+
+    def val():
+        return (
+            100 - 100 / (1+a/b)
+            if b
+            else (100 if a else 50)
+        )
+
+    out.append(val())
+
+    for x, y in zip(g[n:], l[n:]):
+        a = (a*(n-1)+x)/n
+        b = (b*(n-1)+y)/n
+        out.append(val())
+
+    return out
+
+
+def macd(v):
+    d = [
+        a-b
+        for a, b in zip(
+            ema(v, 12),
+            ema(v, 26)
+        )
+    ]
+
+    s = ema(d, 9)
+
+    return (
+        d,
+        s,
+        [a-b for a, b in zip(d, s)]
+    )
+
+
+def analyze(rows, mid, high):
+
+    c = [x[4] for x in rows]
+    m = [x[4] for x in mid]
+    h = [x[4] for x in high]
+
+    e5, e10, e20 = [
+        ema(c, n)
+        for n in (5, 10, 20)
+    ]
+
+    r6, r12, r24 = [
+        rsi(c, n)
+        for n in (6, 12, 24)
+    ]
+
+    d, s, hist = macd(c)
+
+    t, o, hi, lo, price, vol = rows[-1]
+    prev = rows[-2]
+
+    atr = st.mean(
+        max(
+            x[2]-x[3],
+            abs(x[2]-y[4]),
+            abs(x[3]-y[4])
+        )
+        for y, x in zip(
+            rows[-15:-1],
+            rows[-14:]
+        )
+    )
+
+    if atr <= 0:
+        raise ValueError('zero ATR')
+
+    support = min(
+        x[3] for x in rows[-21:-1]
+    )
+
+    resistance = max(
+        x[2] for x in rows[-21:-1]
+    )
+
+    bull = (
+        m[-1] > ema(m, 20)[-1]
+        and h[-1] > ema(h, 20)[-1]
+    )
+
+    bear = (
+        m[-1] < ema(m, 20)[-1]
+        and h[-1] < ema(h, 20)[-1]
+    )
+
+    trend = (
+        'UP' if bull
+        else 'DOWN' if bear
+        else 'MIXED'
+    )
+
+    vr = vol / max(
+        st.mean(
+            x[5] for x in rows[-21:-1]
+        ),
+        1e-12
+    )
+
+    improve = hist[-1] > hist[-2]
+    weaken = hist[-1] < hist[-2]
+
+    old_hi = max(
+        x[2] for x in rows[-14:-2]
+    )
+
+    old_lo = min(
+        x[3] for x in rows[-14:-2]
+    )
+
+    retest_up = (
+        prev[4] > old_hi
+        and lo <= old_hi + .4*atr
+        and price > old_hi
+        and price > o
+    )
+
+    retest_dn = (
+        prev[4] < old_lo
+        and hi >= old_lo - .4*atr
+        and price < old_lo
+        and price < o
+    )
+
+    pull_up = (
+        lo <= e20[-1] + .4*atr
+        and price > e20[-1]
+        and price > o
+        and price > prev[2]
+    )
+
+    pull_dn = (
+        hi >= e20[-1] - .4*atr
+        and price < e20[-1]
+        and price < o
+        and price < prev[3]
+    )
+
+    break_up = (
+        price > resistance
+        and price > o
+    )
+
+    break_dn = (
+        price < support
+        and price < o
+    )
+
+    near_level = (
+        abs(price-e20[-1]) <= atr
+        or abs(price-resistance) <= atr
+        or abs(price-support) <= atr
+    )
+
+    warn_up = (
+        bull
+        and near_level
+        and improve
+        and r6[-1] > r6[-2]
+    )
+
+    warn_dn = (
+        bear
+        and near_level
+        and weaken
+        and r6[-1] < r6[-2]
+    )
+
+    side = None
+    kind = None
+
+    if (
+        bull
+        and 45 < r6[-1] < 80
+        and improve
+        and vr >= 1.1
+        and price > e20[-1]
+        and (
+            retest_up
+            or pull_up
+            or break_up
+        )
+    ):
+        side = 1
+        kind = (
+            '突破回踩' if retest_up
+            else '支撐回踩' if pull_up
+            else '突破'
+        )
+
+    if (
+        bear
+        and 20 < r6[-1] < 55
+        and weaken
+        and vr >= 1.1
+        and price < e20[-1]
+        and (
+            retest_dn
+            or pull_dn
+            or break_dn
+        )
+    ):
+        side = -1
+        kind = (
+            '跌破回測' if retest_dn
+            else '壓力回測' if pull_dn
+            else '跌破'
+        )
+
+    plan = None
+
+    if side:
+
+        if side == 1:
+            stop = (
+                min(x[3] for x in rows[-5:])
+                - .15*atr
+            )
+        else:
+            stop = (
+                max(x[2] for x in rows[-5:])
+                + .15*atr
+            )
+
+        distance = side * (price-stop)
+
+        nr = (
+            distance
+            + FEE*(price+stop)
+        )
+
+        target = (
+            price
+            + side*2*nr
+            + side*FEE*price
+        ) / (1-side*FEE)
+
+        level = (
+            resistance
+            if side == 1
+            else support
+        )
+
+        obstacle = (
+            0 < side*(level-price)
+            < side*(target-price)
+        )
+
+        qty = (
+            min(
+                RISK/nr,
+                CAPITAL*.35*LEVERAGE/price
+            )
+            if nr > 0
+            else 0
+        )
+
+        if (
+            distance > 0
+            and stop > 0
+            and target > 0
+            and qty > 0
+            and not obstacle
+            and distance < price*.05
+        ):
+            plan = {
+                'side': side,
+                'kind': kind,
+                'entry': price,
+                'stop': stop,
+                'target': target,
+                'qty': qty,
+                'risk': qty*nr,
+                't': t,
+                'nr': nr,
+                'margin': qty*price/LEVERAGE
+            }
+
+    return dict(
+        rows=rows,
+        t=t,
+        price=price,
+        trend=trend,
+        support=support,
+        resistance=resistance,
+        atr=atr,
+        vr=vr,
+        e5=e5,
+        e10=e10,
+        e20=e20,
+        r6=r6,
+        r12=r12,
+        r24=r24,
+        d=d,
+        s=s,
+        hist=hist,
+        warn=(
+            1 if warn_up
+            else -1 if warn_dn
+            else 0
+        ),
+        plan=plan
+    )
+
+
+def chart(symbol, a):
+
+    import matplotlib
+    matplotlib.use('Agg')
+
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+
+    n = 48
+    rows = a['rows'][-n:]
+    x = list(range(len(rows)))
+
+    fig, axes = plt.subplots(
+        4,
+        1,
+        figsize=(10, 8),
+        sharex=True,
+        gridspec_kw={
+            'height_ratios': [4, 1, 1.4, 1.4]
+        }
+    )
+
+    ax, vax, maxis, rax = axes
+
+    for i, (_, o, h, l, c, v) in enumerate(rows):
+
+        col = (
+            '#15966a'
+            if c >= o
+            else '#d54b63'
+        )
+
+        ax.vlines(i, l, h, color=col)
+
+        ax.add_patch(
+            Rectangle(
+                (i-.33, min(o, c)),
+                .66,
+                max(
+                    abs(c-o),
+                    a['atr']*.015
+                ),
+                color=col
+            )
+        )
+
+        vax.bar(i, v, color=col)
+
+    ax.autoscale_view()
+
+    for k, col in [
+        ('e5', '#e3a13c'),
+        ('e10', '#d9509b'),
+        ('e20', '#338fcc')
+    ]:
+        ax.plot(
+            x,
+            a[k][-n:],
+            label=k.upper(),
+            color=col,
+            lw=1
+        )
+
+    for k, col in [
+        ('support', '#15966a'),
+        ('resistance', '#d54b63')
+    ]:
+        ax.axhline(
+            a[k],
+            ls='--',
+            color=col,
+            label=k
+        )
+
+    if a['plan']:
+        for k, col in [
+            ('stop', '#d54b63'),
+            ('target', '#15966a')
+        ]:
+            ax.axhline(
+                a['plan'][k],
+                ls=':',
+                color=col,
+                label=k
+            )
+
+    ax.legend(
+        fontsize=7,
+        ncol=4
+    )
+
+    ax.set_title(
+        f'{symbol} | 5m closed candles | '
+        f'{stamp(a["t"]+300)} UTC+8'
+    )
+
+    maxis.bar(
+        x,
+        a['hist'][-n:],
+        color=[
+            '#15966a' if y >= 0
+            else '#d54b63'
+            for y in a['hist'][-n:]
+        ]
+    )
+
+    maxis.plot(
+        x,
+        a['d'][-n:],
+        lw=1
+    )
+
+    maxis.plot(
+        x,
+        a['s'][-n:],
+        lw=1
+    )
+
+    maxis.set_ylabel('MACD')
+
+    for k in ('r6', 'r12', 'r24'):
+        rax.plot(
+            x,
+            a[k][-n:],
+            label=k.upper(),
+            lw=1
+        )
+
+    for y in (30, 50, 70):
+        rax.axhline(
+            y,
+            color='gray',
+            ls=':',
+            lw=.6
+        )
+
+    rax.set_ylim(0, 100)
+    rax.legend(fontsize=7, ncol=3)
+
+    vax.set_ylabel('VOL')
+    rax.set_ylabel('RSI')
+
+    ticks = list(
+        range(0, len(rows), 12)
+    )
+
+    rax.set_xticks(
+        ticks,
+        [stamp(rows[i][0]) for i in ticks],
+        fontsize=8
+    )
+
+    fig.tight_layout()
+
+    out = io.BytesIO()
+
+    fig.savefig(
+        out,
+        format='png',
+        dpi=125
+    )
+
+    plt.close(fig)
+
+    return out.getvalue()
+
+
+def emit(s, key, text, cooldown=0, photo=None):
+
+    now = time.time()
+
+    if (
+        key in s['sent']
+        and now-s['sent'][key] < cooldown
+    ):
+        return False
+
+    telegram(text, photo)
+
+    s['sent'][key] = now
+
+    save(s)
+
+    return True
+
+
+def paper_update(s, symbol, rows):
+
+    pos = s['paper'].get(symbol)
+
+    if not pos:
+        return
+
+    later = [
+        x for x in rows
+        if x[0] > pos['last']
+    ]
+
+    for t, o, h, l, c, v in later:
+
+        if t-pos['last'] != 300:
+            s['stats']['expired'] += 1
+            del s['paper'][symbol]
+            save(s)
+            return
+
+        side = pos['side']
+        stop = pos['stop']
+        target = pos['target']
+
+        hit_stop = (
+            l <= stop
+            if side == 1
+            else h >= stop
+        )
+
+        hit_target = (
+            h >= target
+            if side == 1
+            else l <= target
+        )
+
+        if (
+            hit_stop
+            or hit_target
+            or t-pos['t'] >= 86400
+        ):
+
+            if hit_stop:
+                exitp = (
+                    min(o, stop)
+                    if side == 1
+                    else max(o, stop)
+                )
+
+            elif hit_target:
+                exitp = target
+
+            else:
+                exitp = c
+
+            rr = (
+                side*(exitp-pos['entry'])
+                - FEE*(exitp+pos['entry'])
+            ) / pos['nr']
+
+            s['stats']['r'] += rr
+
+            result = (
+                'win' if rr > 0
+                else 'loss'
+            )
+
+            s['stats'][result] += 1
+
+            del s['paper'][symbol]
+
+            save(s)
+            return
+
+        pos['last'] = t
+
+    save(s)
+
+
+def main():
+
+    s = load()
+    now = time.time()
+
+    s['sent'] = {
+        k: v
+        for k, v in s['sent'].items()
+        if now-v < 172800
+    }
+
+    save(s)
+
+    report = []
+    errors = []
+    count = 0
+    latest = None
+
+    if TEST:
+        telegram(
+            'V2.0 Telegram 連線測試成功；'
+            '接著檢查三種行情。'
+        )
 
     for symbol in SYMBOLS:
+
         try:
-            analyze(symbol)
-        except Exception as error:
-            errors += 1
-            print(
-                symbol,
-                type(error).__name__,
-                "monitor failed"
+
+            rows = candles(symbol, '5m')
+            mid = candles(symbol, '15m')
+            high = candles(symbol, '1H')
+
+            a = analyze(rows, mid, high)
+            latest = (symbol, a)
+
+            paper_update(s, symbol, rows)
+
+            label = {
+                'UP': '偏多',
+                'DOWN': '偏空',
+                'MIXED': '分歧'
+            }[a['trend']]
+
+            line = (
+                f'{symbol.split("-")[0]} '
+                f'{a["price"]:.4f} | '
+                f'{label} | '
+                f'RSI6 {a["r6"][-1]:.1f} | '
+                f'S {a["support"]:.4f} '
+                f'R {a["resistance"]:.4f} | '
+                f'{stamp(a["t"]+300)}'
+            )
+
+            report.append(line)
+            print(line)
+
+            if TEST:
+                continue
+
+            if time.time()-(a['t']+300) > 420:
+                continue
+
+            plan = a['plan']
+
+            if plan:
+
+                side = (
+                    '多' if plan['side'] == 1
+                    else '空'
+                )
+
+                key = (
+                    f'{symbol}:signal:'
+                    f'{side}:{a["t"]}'
+                )
+
+                if (
+                    key not in s['sent']
+                    and symbol not in s['paper']
+                ):
+
+                    msg = (
+                        f'🔔 {symbol} {side}方觀察｜'
+                        f'{plan["kind"]}\n'
+                        f'收盤 {stamp(a["t"]+300)} 台灣\n'
+                        f'參考價 {plan["entry"]:.4f}\n'
+                        f'停損 {plan["stop"]:.4f}\n'
+                        f'投射目標 {plan["target"]:.4f}'
+                        '（非預測）\n'
+                        '淨風報約 1:2\n'
+                        '10倍估計保證金 '
+                        f'{plan["margin"]:.2f} U\n'
+                        f'計畫風險 {plan["risk"]:.2f} U\n'
+                        f'量比 {a["vr"]:.2f}\n'
+                        '僅模擬觀察，未計滑價與資金費；'
+                        '勿追過期價格。'
+                    )
+
+                    if emit(
+                        s,
+                        key,
+                        msg,
+                        172800,
+                        chart(symbol, a)
+                    ):
+
+                        s['paper'][symbol] = {
+                            **plan,
+                            'last': plan['t']
+                        }
+
+                        save(s)
+                        count += 1
+
+            elif a['warn']:
+
+                side = (
+                    '多' if a['warn'] == 1
+                    else '空'
+                )
+
+                key = (
+                    f'{symbol}:warning:{side}'
+                )
+
+                if now-s['sent'].get(key, 0) >= 3600:
+
+                    emit(
+                        s,
+                        key,
+                        f'🟡 {symbol} {side}方提前預警\n'
+                        f'{line}\n'
+                        '接近均線或區間邊界，'
+                        '動能變化；未達確認條件。',
+                        3600,
+                        chart(symbol, a)
+                    )
+
+        except Exception as e:
+
+            error = (
+                f'{symbol}: '
+                f'{type(e).__name__}: '
+                f'{str(e)[:140]}'
+            )
+
+            errors.append(error)
+            print(error)
+
+    stats = s['stats']
+
+    n = stats['win'] + stats['loss']
+
+    rate = (
+        f'{stats["win"]/n:.1%}'
+        if n
+        else '尚無結案'
+    )
+
+    title = (
+        '手動測試'
+        if TEST
+        else '每小時運作回報'
+    )
+
+    msg = (
+        f'V2.0 {title}｜{stamp(now)} 台灣\n'
+        + '\n'.join(report+errors)
+        + f'\n模擬結案 {n}'
+        + f'｜正收益率 {rate}'
+        + f'｜累計 {stats["r"]:.2f}R'
+        + f'｜資料缺失 {stats["expired"]}'
+        + f'\n本次確認提醒 {count}；'
+        + '未列標的不代表沒有風險。'
+    )
+
+    if TEST:
+
+        telegram(
+            msg,
+            chart(*latest) if latest else None
+        )
+
+    else:
+
+        emit(
+            s,
+            'heartbeat',
+            msg,
+            3600
+        )
+
+        if errors:
+            emit(
+                s,
+                'errors',
+                '⚠️ 行情/程式異常\n'
+                + '\n'.join(errors),
+                1800
             )
 
     if errors:
         raise RuntimeError(
-            f"{errors} market checks failed"
+            'One or more market checks failed'
         )
 
-if __name__ == "__main__":
+
+if __name__ == '__main__':
     main()
