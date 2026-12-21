@@ -17,8 +17,11 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m unittest -v
+      - run: python forward31.py
       - run: python -u backtest31.py
+        if: github.event_name == 'workflow_dispatch'
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: quant31-report
           path: results31/

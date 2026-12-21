@@ -984,12 +984,26 @@ def main():
 
     else:
 
-        emit(
-            s,
-            'heartbeat',
-            msg,
-            3600
-        )
+        # Append one paper-only summary to the existing hourly notification.
+        today = datetime.fromtimestamp(now, TZ)
+        daily = today.strftime('v31-%Y%m%d')
+        include = False
+        if today.hour >= 8 and daily not in s['sent'] and now-s['sent'].get('heartbeat',0)>=3600:
+            try:
+                import forward31
+                if forward31.STATE.exists():
+                    snapshot = json.loads(forward31.STATE.read_text())
+                    if 0 <= now-snapshot['end'] <= 7200:
+                        msg += '\n\n'+forward31.digest(snapshot)
+                        include = True
+                    else:
+                        msg += '\nV3.1 行情待補，暫停報表'
+            except Exception as exc:
+                print('V3.1 report unavailable',type(exc).__name__)
+
+        if emit(s,'heartbeat',msg,3600) and include:
+            s['sent'][daily] = now
+            save(s)
 
         if errors:
             emit(
