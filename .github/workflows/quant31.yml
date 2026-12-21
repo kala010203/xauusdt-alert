@@ -1,0 +1,28 @@
+name: Quant 3.1 validation
+on:
+  push:
+    branches: [quant-v31-paper]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest -v
+      - run: python forward31.py
+      - run: python -u backtest31.py
+        if: github.event_name == 'workflow_dispatch'
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: quant31-report
+          path: results31/
+          retention-days: 30

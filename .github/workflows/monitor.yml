@@ -43,6 +43,11 @@ jobs:
           MPLBACKEND: Agg
         run: python monitor.py
 
+      - name: Refresh V3.1 isolated paper accounts
+        if: ${{ github.event_name == 'schedule' }}
+        timeout-minutes: 3
+        run: python forward31.py
+
       - uses: actions/cache/save@v4
         if: ${{ always() && hashFiles('.monitor-state/state.json') != '' }}
         with:
