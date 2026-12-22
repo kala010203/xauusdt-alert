@@ -1,0 +1,26 @@
+name: 4U Quant 3.2 research
+on:
+  push:
+    branches: [quant-v32-research]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest -v
+      - run: python -u research32.py
+      - run: cat results32/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quant32-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results32/
+          retention-days: 30
