@@ -61,5 +61,22 @@ def digest(state):
     return '\n'.join(lines)
 
 
+def desk_summary(state):
+    """Only the figures already printed in digest(), for the read-only 4U desk.
+    Keep runner files, market history, credentials and individual trades out.
+    """
+    rows = []
+    for name in NAMES:
+        a = state['accounts'][name]
+        n = a['count']
+        rate = int(f"{a['wins']/n:.0%}"[:-1]) if n else None
+        rows.append([n, rate, float(f"{a['equity']:.2f}"), float(f"{100*a['dd']:.1f}")])
+    return [state['origin'], state['end'], rows]
+
+
 if __name__ == '__main__':
-    print(digest(advance()))
+    snapshot = advance()
+    print(digest(snapshot))
+    # Machine-readable copy of the public summary, no extra network requests.
+    print('::notice title=4U Quant 4.0::4U-PAPER-31 ' +
+          json.dumps(desk_summary(snapshot), separators=(',', ':'), allow_nan=False))
