@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta, timezone
-from strategies import NAMES, PAIRS, FEE, WARM, signals
+from strategies import NAMES, PAIRS, FEE, WARM, signals, replay_pairs
 
 TZ = timezone(timedelta(hours=8))
 
@@ -71,8 +71,9 @@ def step(a, name, bars, candidates, slip=.0002, final=False):
 def replay(data, start, end, accounts, slip=.0002, close=False, log=None):
     if start<WARM or end>min(map(len,data.values())):
         raise ValueError('incorrect replay window')
+    pairs = replay_pairs(accounts)
     for i in range(start,end):
-        bars = {k:data[k][i] for k in PAIRS}
+        bars = {k:data[k][i] for k in pairs}
         if len({b[0] for b in bars.values()})!=1:
             raise ValueError('timestamp mismatch')
         candidates = {k:signals(data[k],i) for k in PAIRS}

@@ -5,7 +5,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from feed31 import fetch, validate
 from engine31 import account, local, replay
-from strategies import NAMES, PAIRS, WARM
+from strategies import NAMES, PAIRS, WARM, replay_pairs
 
 STATE = Path('.monitor-state/quant31.json')
 
@@ -35,11 +35,13 @@ def advance(path=STATE, now=None):
             rows = fetch(pair,start-WARM*300,end)
         validate(rows,start-WARM*300,end)
         return rows
+    pairs = replay_pairs(state['accounts'])
     with ThreadPoolExecutor(4) as executor:
-        data = dict(zip(PAIRS,executor.map(update,PAIRS)))
+        data = dict(zip(pairs,executor.map(update,pairs)))
     log = state['trades']
     replay(data,WARM,len(data[PAIRS[0]]),state['accounts'],log=log)
-    state.update(history={k:v[-WARM:] for k,v in data.items()},end=end)
+    keep = replay_pairs(state['accounts'])
+    state.update(history={k:data[k][-WARM:] for k in keep},end=end)
     path.parent.mkdir(exist_ok=True,parents=True)
     tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps(state,ensure_ascii=False,allow_nan=False))

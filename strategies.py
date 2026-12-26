@@ -2,7 +2,15 @@
 from statistics import fmean
 
 NAMES = ('趨勢突破', '趨勢回踩', '超跌反彈', '假突破反轉', '成交量異常')
-PAIRS = ('BTC', 'ETH', 'XAU', 'RIVER')
+PAIRS = ('BTC', 'ETH', 'XAU')
+EXIT_ONLY = ('RIVER',)
+
+
+def replay_pairs(accounts):
+    """Keep quotes for retired markets only until their last paper exit."""
+    held = {a['position']['pair'] for a in accounts.values() if a['position']}
+    return PAIRS + tuple(k for k in EXIT_ONLY if k in held)
+
 WARM = 600
 FEE = .0005
 

@@ -4,7 +4,7 @@ import math
 import time
 from urllib.parse import urlencode
 from urllib.request import urlopen, Request
-from strategies import PAIRS
+from strategies import PAIRS, EXIT_ONLY
 
 
 def validate(rows, start, end):
@@ -18,7 +18,7 @@ def validate(rows, start, end):
 
 
 def fetch(pair, start, end):
-    if pair not in PAIRS or start>=end:
+    if pair not in PAIRS + EXIT_ONLY or start>=end:
         raise ValueError('invalid request')
     pool = {}
     cursor = end
