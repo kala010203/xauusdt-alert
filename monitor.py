@@ -720,6 +720,39 @@ def emit(s, key, text, cooldown=0, photo=None):
     return True
 
 
+def asset(symbol):
+    code = symbol.split('-')[0]
+    return '黃金 XAU' if code == 'XAU' else code
+
+
+def ticket(symbol, plan):
+    return symbol.split('-')[0] + '-' + datetime.fromtimestamp(
+        plan['t'] + 300, TZ
+    ).strftime('%y%m%d-%H%M')
+
+
+def direction(side):
+    return '多' if side == 1 else '空'
+
+
+def confirmation(symbol, a):
+    plan = a['plan']
+    side = direction(plan['side'])
+    icon = '🟢' if side == '多' else '🔴'
+    return (
+        f'{icon} {asset(symbol)}｜模擬做{side}確認｜只用模擬金\n'
+        f'#{ticket(symbol, plan)}｜OKX {symbol} 永續\n'
+        f'台灣 {stamp(plan["t"]+300)} 5分收盤\n'
+        f'模擬進場 {plan["entry"]:.4f} USDT\n'
+        f'停損 {plan["stop"]:.4f}｜止盈 {plan["target"]:.4f}\n'
+        f'原因：15分與1小時偏{side}，5分{plan["kind"]}，'
+        f'成交量為前20根平均的 {a["vr"]:.2f} 倍。\n'
+        f'V2 模擬本金 {CAPITAL} U｜{LEVERAGE} 倍估計保證金 {plan["margin"]:.2f} U\n'
+        f'按停損價成交估虧 {plan["risk"]:.2f} U，未計滑價及資金費。\n'
+        '已按收盤價記錄。錯過價格就跳過，其他平台報價可能不同。'
+    )
+
+
 def paper_update(s, symbol, rows):
 
     pos = s['paper'].get(symbol)
@@ -738,7 +771,10 @@ def paper_update(s, symbol, rows):
             s['stats']['expired'] += 1
             del s['paper'][symbol]
             save(s)
-            return
+            return (
+                f'⚠️ {asset(symbol)}｜模擬追蹤中斷，請核對模擬倉\n'
+                f'#{ticket(symbol, pos)} 缺少5分K，無法判定出場，未計勝負。'
+            )
 
         side = pos['side']
         stop = pos['stop']
@@ -792,7 +828,16 @@ def paper_update(s, symbol, rows):
             del s['paper'][symbol]
 
             save(s)
-            return
+            reason = '停損' if hit_stop else '止盈' if hit_target else '滿24小時'
+            if hit_stop and hit_target:
+                reason = '同根觸及兩價，模擬按停損計'
+            return (
+                f'🟠 {asset(symbol)}｜模擬{direction(side)}單出場｜{reason}\n'
+                f'#{ticket(symbol, pos)}｜台灣 {stamp(t+300)} 收盤確認\n'
+                f'進場 {pos["entry"]:.4f} → 模擬出場 {exitp:.4f}\n'
+                f'估計損益 {rr*pos["nr"]*pos.get("qty", pos["risk"]/pos["nr"]):+.2f} U（未計滑價與資金費）\n'
+                '本筆模擬已結束，沒有自動操作你的帳戶。'
+            )
 
         pos['last'] = t
 
@@ -834,7 +879,19 @@ def main():
             a = analyze(rows, mid, high)
             latest = (symbol, a)
 
-            paper_update(s, symbol, rows)
+            outbox = s.setdefault('exit_notices', {})
+            if not TEST and symbol in outbox:
+                emit(s, *outbox[symbol], 172800)
+                del outbox[symbol]
+                save(s)
+            previous = s['paper'].get(symbol)
+            closed = paper_update(s, symbol, rows)
+            if closed and not TEST:
+                outbox[symbol] = [f'{symbol}:close:{ticket(symbol, previous)}', closed]
+                save(s)
+                emit(s, *outbox[symbol], 172800)
+                del outbox[symbol]
+                save(s)
 
             label = {
                 'UP': '偏多',
@@ -842,16 +899,14 @@ def main():
                 'MIXED': '分歧'
             }[a['trend']]
 
+            pos = s['paper'].get(symbol)
+            status = '無模擬倉'
+            if pos:
+                status = f'模擬{direction(pos["side"])}單追蹤中 #{ticket(symbol, pos)}'
             line = (
-                f'{symbol.split("-")[0]} '
-                f'{a["price"]:.4f} | '
-                f'{label} | '
-                f'RSI6 {a["r6"][-1]:.1f} | '
-                f'S {a["support"]:.4f} '
-                f'R {a["resistance"]:.4f} | '
-                f'{stamp(a["t"]+300)}'
+                f'{asset(symbol)} {a["price"]:.4f}｜{label}｜{status}'
+                f'（{stamp(a["t"]+300)}）'
             )
-
             report.append(line)
             print(line)
 
@@ -862,6 +917,21 @@ def main():
                 continue
 
             plan = a['plan']
+
+            if pos:
+                continue
+
+            # Track only warnings actually sent. A warning is never a position.
+            pending = s.setdefault('pending', {})
+            old = pending.get(symbol)
+            current = plan['side'] if plan else a['warn']
+            if old and old['side'] != current:
+                emit(s, f'{symbol}:cancel:{old["t"]}',
+                     f'⚪ {asset(symbol)}｜{direction(old["side"])}方預警取消，先等\n'
+                     f'台灣 {stamp(old["t"]+300)} 的條件已消失，未建立這筆模擬單。',
+                     172800)
+                pending.pop(symbol)
+                save(s)
 
             if plan:
 
@@ -880,22 +950,7 @@ def main():
                     and symbol not in s['paper']
                 ):
 
-                    msg = (
-                        f'🔔 {symbol} {side}方觀察｜'
-                        f'{plan["kind"]}\n'
-                        f'收盤 {stamp(a["t"]+300)} 台灣\n'
-                        f'參考價 {plan["entry"]:.4f}\n'
-                        f'停損 {plan["stop"]:.4f}\n'
-                        f'投射目標 {plan["target"]:.4f}'
-                        '（非預測）\n'
-                        '淨風報約 1:2\n'
-                        '10倍估計保證金 '
-                        f'{plan["margin"]:.2f} U\n'
-                        f'計畫風險 {plan["risk"]:.2f} U\n'
-                        f'量比 {a["vr"]:.2f}\n'
-                        '僅模擬觀察，未計滑價與資金費；'
-                        '勿追過期價格。'
-                    )
+                    msg = confirmation(symbol, a)
 
                     if emit(
                         s,
@@ -905,12 +960,16 @@ def main():
                         chart(symbol, a)
                     ):
 
+                        pending.pop(symbol, None)
                         s['paper'][symbol] = {
                             **plan,
                             'last': plan['t']
                         }
 
                         save(s)
+                        report[-1] = line.replace(
+                            '無模擬倉', f'模擬{side}單追蹤中 #{ticket(symbol, plan)}'
+                        )
                         count += 1
 
             elif a['warn']:
@@ -926,16 +985,16 @@ def main():
 
                 if now-s['sent'].get(key, 0) >= 3600:
 
-                    emit(
-                        s,
-                        key,
-                        f'🟡 {symbol} {side}方提前預警\n'
-                        f'{line}\n'
-                        '接近均線或區間邊界，'
-                        '動能變化；未達確認條件。',
-                        3600,
-                        chart(symbol, a)
-                    )
+                    if emit(
+                        s, key,
+                        f'🟡 {asset(symbol)}｜{side}方提前預警，先等，不進場\n'
+                        f'台灣 {stamp(a["t"]+300)}｜5分收盤 {a["price"]:.4f}\n'
+                        f'支撐 {a["support"]:.4f}｜壓力 {a["resistance"]:.4f}\n'
+                        f'接近均線或區間邊界。等「模擬做{side}確認」才記單。',
+                        3600, chart(symbol, a)
+                    ):
+                        pending[symbol] = dict(side=a['warn'], t=a['t'])
+                        save(s)
 
         except Exception as e:
 
@@ -959,19 +1018,21 @@ def main():
     )
 
     title = (
+        '部分檢查失敗，請核對模擬倉' if errors else
         '手動測試'
         if TEST
-        else '每小時運作回報'
+        else '狀態回報，無需操作'
     )
 
     msg = (
-        f'V2.0 {title}｜{stamp(now)} 台灣\n'
+        f'📋 4U｜{title}｜台灣 {stamp(now)}\n'
+        '偏多偏空只代表方向。只有「模擬做多／做空確認」才是新單。\n'
         + '\n'.join(report+errors)
-        + f'\n模擬結案 {n}'
-        + f'｜正收益率 {rate}'
-        + f'｜累計 {stats["r"]:.2f}R'
+        + f'\nV2 模擬結案 {n}'
+        + f'｜獲利筆數占比 {rate}'
+        + f'｜累計 {stats["r"]:.2f} 倍單筆風險'
         + f'｜資料缺失 {stats["expired"]}'
-        + f'\n本次確認提醒 {count}；'
+        + f'\n本次新模擬單 {count}；'
         + '未列標的不代表沒有風險。'
     )
 
@@ -994,7 +1055,7 @@ def main():
                 if forward31.STATE.exists():
                     snapshot = json.loads(forward31.STATE.read_text())
                     if 0 <= now-snapshot['end'] <= 7200:
-                        msg += '\n\n'+forward31.digest(snapshot)
+                        msg += '\n\n以下是獨立測試成績，無需跟單。\n'+forward31.digest(snapshot)
                         include = True
                     else:
                         msg += '\nV3.1 行情待補，暫停報表'
