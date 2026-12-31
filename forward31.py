@@ -40,6 +40,14 @@ def advance(path=STATE, now=None):
         data = dict(zip(pairs,executor.map(update,pairs)))
     log = state['trades']
     replay(data,WARM,len(data[PAIRS[0]]),state['accounts'],log=log)
+    # Isolate the experiment from the original five accounts and trade log.
+    try:
+        import paper500
+        trial = paper500.advance(state.get('paper500'),data,start,end)
+        json.dumps(trial, allow_nan=False)
+        state['paper500'] = trial
+    except Exception as exc:
+        print('::warning::500U replay unavailable: '+type(exc).__name__)
     keep = replay_pairs(state['accounts'])
     state.update(history={k:data[k][-WARM:] for k in keep},end=end)
     path.parent.mkdir(exist_ok=True,parents=True)
@@ -82,3 +90,9 @@ if __name__ == '__main__':
     # Machine-readable copy of the public summary, no extra network requests.
     print('::notice title=4U Quant 4.0::4U-PAPER-31 ' +
           json.dumps(desk_summary(snapshot), separators=(',', ':'), allow_nan=False))
+
+    if 'paper500' in snapshot:
+        import paper500
+        paper500.report(snapshot['paper500'])
+    else:
+        print('500U waiting for first eligible refresh')
