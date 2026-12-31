@@ -21,6 +21,12 @@ def advance(path=STATE, now=None):
         if start>end:
             raise ValueError('clock moved backwards')
         if end-start<3600:
+            if 'paper500' in state:
+                return state
+            # Seed from the existing checkpoint without replaying or editing V3.1.
+            import paper500
+            state['paper500'] = paper500.fresh(start)
+            persist(path,state)
             return state
     else:
         start = end
@@ -47,15 +53,20 @@ def advance(path=STATE, now=None):
         json.dumps(trial, allow_nan=False)
         state['paper500'] = trial
     except Exception as exc:
-        print('::warning::500U replay unavailable: '+type(exc).__name__)
+        # Leave the last consistent checkpoint in place for automatic replay.
+        raise RuntimeError('500U replay failed: '+type(exc).__name__) from None
     keep = replay_pairs(state['accounts'])
     state.update(history={k:data[k][-WARM:] for k in keep},end=end)
+    persist(path,state)
+    print('Quant 3.1 paper',local(start),local(end),len(log))
+    return state
+
+
+def persist(path,state):
     path.parent.mkdir(exist_ok=True,parents=True)
     tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps(state,ensure_ascii=False,allow_nan=False))
     tmp.replace(path)
-    print('Quant 3.1 paper',local(start),local(end),len(log))
-    return state
 
 
 def digest(state):
